@@ -70,13 +70,51 @@ export function __resetTokenCache() {
   cachedToken = null;
 }
 
+const RETRY_DELAYS_MS = [300, 700, 1200, 2000];
+
+/**
+ * fetch + JSON parse with retries for transient gateway failures. PhonePe's
+ * edge intermittently answers with a 5xx and an empty body (seen heavily on
+ * the UAT sandbox), which made `res.json()` throw "Unexpected end of JSON
+ * input". We retry on network errors, 5xx, and unparseable bodies; 4xx
+ * responses are returned as-is so the caller can surface PhonePe's message.
+ */
+async function fetchJsonWithRetry(
+  url: string,
+  init: RequestInit,
+): Promise<{ res: Response; json: any }> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, RETRY_DELAYS_MS[attempt - 1]));
+    try {
+      const res = await fetch(url, init);
+      if (typeof res.status === 'number' && res.status >= 500) {
+        lastError = new Error(`HTTP ${res.status}`);
+        continue;
+      }
+      try {
+        return { res, json: await res.json() };
+      } catch {
+        lastError = new Error(`empty or non-JSON response (HTTP ${res.status ?? '?'})`);
+      }
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  throw new Error(
+    `PhonePe gateway unavailable after ${RETRY_DELAYS_MS.length + 1} attempts: ${
+      lastError instanceof Error ? lastError.message : String(lastError)
+    }`,
+  );
+}
+
 async function getAuthToken(): Promise<string> {
   const now = Date.now();
   if (cachedToken && cachedToken.expiresAtMs - 60_000 > now) {
     return cachedToken.accessToken;
   }
   const cfg = getPhonePeConfig();
-  const res = await fetch(authUrl(cfg), {
+  const { res, json } = await fetchJsonWithRetry(authUrl(cfg), {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
@@ -86,7 +124,6 @@ async function getAuthToken(): Promise<string> {
       grant_type: 'client_credentials',
     }).toString(),
   });
-  const json = await res.json();
   if (!res.ok || !json?.access_token) {
     throw new Error(`PhonePe auth failed: ${json?.message || res.status}`);
   }
@@ -110,7 +147,7 @@ export async function createOrder(opts: {
 }): Promise<PhonePeOrder> {
   const cfg = getPhonePeConfig();
   const token = await getAuthToken();
-  const res = await fetch(`${apiBaseUrl(cfg)}/checkout/v2/pay`, {
+  const { res, json } = await fetchJsonWithRetry(`${apiBaseUrl(cfg)}/checkout/v2/pay`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -125,7 +162,6 @@ export async function createOrder(opts: {
       },
     }),
   });
-  const json = await res.json();
   if (!res.ok || !json?.orderId || !json?.redirectUrl) {
     const message =
       res.ok && json?.orderId && !json?.redirectUrl
@@ -145,10 +181,9 @@ export interface PhonePeOrderStatus {
 export async function checkOrderStatus(merchantOrderId: string): Promise<PhonePeOrderStatus> {
   const cfg = getPhonePeConfig();
   const token = await getAuthToken();
-  const res = await fetch(`${apiBaseUrl(cfg)}/checkout/v2/order/${merchantOrderId}/status`, {
+  const { res, json } = await fetchJsonWithRetry(`${apiBaseUrl(cfg)}/checkout/v2/order/${merchantOrderId}/status`, {
     headers: { Authorization: `O-Bearer ${token}` },
   });
-  const json = await res.json();
   if (!res.ok) {
     throw new Error(`PhonePe checkOrderStatus failed: ${json?.message || res.status}`);
   }

@@ -39,7 +39,10 @@ function ApplicationFormPage() {
         const res = await fetch(`/api/applications/track/${tracking}`);
         const json = await res.json();
         const app = json?.data?.data || json?.data;
-        if (!cancelled && app && app.id === appId && app.current_status === 'DRAFT' && app.vertical === 'BOYS_HOSTEL') {
+        // The public track endpoint no longer returns `id` (S-02), so we can't
+        // cross-check appId here. That's fine: /api/payments/phonepe/initiate
+        // rejects any applicationId whose contact doesn't match the OTP session.
+        if (!cancelled && app && app.current_status === 'DRAFT' && app.vertical === 'BOYS_HOSTEL') {
           setPendingApplicationId(appId);
           setPendingTrackingNumber(tracking);
         }
