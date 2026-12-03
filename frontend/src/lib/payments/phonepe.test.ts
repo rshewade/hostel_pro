@@ -144,6 +144,54 @@ describe('createOrder', () => {
       createOrder({ amount: 500, merchantOrderId: 'Y', redirectUrl: 'http://x' }),
     ).rejects.toThrow(/missing redirectUrl in response/);
   });
+
+  it('retries transient 5xx / empty-body gateway responses', async () => {
+    const emptyBody500 = {
+      ok: false,
+      status: 500,
+      json: async () => {
+        throw new SyntaxError('Unexpected end of JSON input');
+      },
+    } as unknown as Response;
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(emptyBody500) // auth attempt 1
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ access_token: 'TOKEN', expires_at: Math.floor(Date.now() / 1000) + 3600 }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw new SyntaxError('Unexpected end of JSON input'); // pay attempt 1: empty 200
+        },
+      } as unknown as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ orderId: 'OMO_RETRY', state: 'PENDING', redirectUrl: 'https://x/r' }),
+      } as Response);
+
+    const order = await createOrder({ amount: 500, merchantOrderId: 'R', redirectUrl: 'http://x' });
+    expect(order.orderId).toBe('OMO_RETRY');
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
+  });
+
+  it('gives a clear error when the gateway keeps failing', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: false,
+      status: 500,
+      json: async () => {
+        throw new SyntaxError('Unexpected end of JSON input');
+      },
+    } as unknown as Response);
+
+    await expect(
+      createOrder({ amount: 500, merchantOrderId: 'Z', redirectUrl: 'http://x' }),
+    ).rejects.toThrow(/PhonePe gateway unavailable after 5 attempts: HTTP 500/);
+  });
 });
 
 describe('checkOrderStatus', () => {
